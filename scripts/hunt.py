@@ -93,6 +93,75 @@ def resolve(region: str, iid: str, hosts: list, rounds: int) -> dict:
     return {h: sorted(ips, key=ipaddress.IPv4Address) for h, ips in by_host.items()}
 
 
+# Runs on each instance: picks the cores for the client and writes meta.json with the host's tuning state
+HOST_PY = r'''
+import glob, json, os, subprocess
+
+def rd(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+def expand(cpulist):
+    out = []
+    for part in filter(None, cpulist.split(",")):
+        a, _, b = part.partition("-")
+        out += range(int(a), int(b or a) + 1)
+    return out
+
+def compact(cpus):
+    ranges = []
+    for c in cpus:
+        if ranges and c == ranges[-1][1] + 1:
+            ranges[-1][1] = c
+        else:
+            ranges.append([c, c])
+    return ",".join(f"{a}-{b}" if b > a else str(a) for a, b in ranges)
+
+def run(*cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+env = os.environ.get
+iface = env("IFACE", "")
+cmdline = dict(a.partition("=")[::2] for a in rd("/proc/cmdline").split())
+isolated = expand(rd("/sys/devices/system/cpu/isolated"))
+pool = isolated or expand(rd("/sys/devices/system/cpu/online"))
+nodes = len(glob.glob("/sys/devices/system/node/node[0-9]*"))
+nic_node = int(rd(f"/sys/class/net/{iface}/device/numa_node", "-1") or -1)
+# On multi-NUMA hosts run next to the NIC; memory follows, since the default policy allocates on the local node
+node_cpus = expand(rd(f"/sys/devices/system/node/node{nic_node}/cpulist")) if nodes > 1 and nic_node >= 0 else []
+local = [c for c in pool if c in node_cpus]
+cpus = compact(local or pool)
+coal = dict(line.split(":", 1) for line in run("ethtool", "-c", iface).splitlines() if ":" in line)
+tuning = {
+    "isolated": rd("/sys/devices/system/cpu/isolated"), "nohz_full": cmdline.get("nohz_full"), "idle": cmdline.get("idle"),
+    # C-states can be limited without idle=poll, as AMIs baked with trading-latency-benchmark's tune_os.yaml do
+    "intel_idle_max_cstate": cmdline.get("intel_idle.max_cstate"), "processor_max_cstate": cmdline.get("processor.max_cstate"),
+    "cpuidle_off": cmdline.get("cpuidle.off"), "cpuidle_driver": rd("/sys/devices/system/cpu/cpuidle/current_driver") or None,
+    "clocksource": rd("/sys/devices/system/clocksource/clocksource0/current_clocksource"),
+    "smt_active": rd("/sys/devices/system/cpu/smt/active") or None,
+    "busy_poll": rd("/proc/sys/net/core/busy_poll") or None, "busy_read": rd("/proc/sys/net/core/busy_read") or None,
+    "irqbalance": run("systemctl", "is-active", "irqbalance").strip() or None, "nic": iface or None,
+    "adaptive_rx": (coal.get("Adaptive RX", "").split() or [None])[0], "rx_usecs": coal.get("rx-usecs", "").strip() or None,
+    "numa_nodes": nodes, "nic_numa_node": nic_node, "cpus": cpus,
+}
+meta = {"instance_id": env("IID"), "instance_type": env("TYPE"), "ami_id": env("AMI"), "kernel": os.uname().release,
+        "az_id": env("AZ"), "partition": env("PART"), "tuning": tuning}
+with open("meta.json", "w") as f:
+    json.dump(meta, f)
+with open("summary.txt", "a") as f:
+    if not isolated:
+        f.write("WARNING: no isolated CPUs\n")
+    f.write(f"pinned: cores {cpus}" + (f" on NUMA node {nic_node} with the NIC\n" if local else "\n"))
+print(cpus)
+'''
+
+
 def instance_script(run_id: str, bucket: str, region: str, mode: str, cex_args: list, start_at: int) -> list:
     args = " ".join(shlex.quote(a) for a in [mode, *cex_args, "--start-at", str(start_at), "--out", "samples.csv"])
     return [
@@ -101,9 +170,11 @@ def instance_script(run_id: str, bucket: str, region: str, mode: str, cex_args: 
         "T=$(curl -sf -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 600')",
         'md() { curl -sf -H "X-aws-ec2-metadata-token: $T" http://169.254.169.254/latest/meta-data/$1 || true; }',
         "IID=$(md instance-id)",
-        """printf '{"instance_id":"%s","instance_type":"%s","ami_id":"%s","kernel":"%s","az_id":"%s","partition":"%s"}\\n' "$IID" "$(md instance-type)" "$(md ami-id)" "$(uname -r)" "$(md placement/availability-zone-id)" "$(md placement/partition-number)" > meta.json""",
+        "IFACE=$(ip -o route show default 2>/dev/null | awk '{print $5; exit}')",
+        'export IID IFACE TYPE="$(md instance-type)" AMI="$(md ami-id)" AZ="$(md placement/availability-zone-id)" PART="$(md placement/partition-number)"',
+        "CPUS=$(python3 - <<'PY'", *HOST_PY.strip().splitlines(), "PY", ")",
+        '[ -n "$CPUS" ] || { CPUS=0-$(($(getconf _NPROCESSORS_ONLN) - 1)); echo "WARNING: host check failed (python3?), no meta.json, running on all cores" >> summary.txt; }',
         "chronyc tracking > chrony-before.txt 2>&1 || true",
-        'CPUS=$(cat /sys/devices/system/cpu/isolated); [ -n "$CPUS" ] || { CPUS=0-$(($(getconf _NPROCESSORS_ONLN) - 1)); echo "WARNING: no isolated CPUs" >> summary.txt; }',
         f'taskset -c "$CPUS" {BIN} {args} >> summary.txt 2>&1; echo "exit=$?" >> summary.txt',
         "chronyc tracking > chrony-after.txt 2>&1 || true",
         f"aws --region {region} s3 cp --only-show-errors --recursive . s3://{bucket}/results/{run_id}/$IID/",
@@ -576,7 +647,7 @@ def history_records(run: dict, meta: dict, run_id: str) -> list:
         m, idx = inst["meta"], index.get(inst["id"])
         host = {"instance_id": inst["id"], "index": idx, "instance_type": m.get("instance_type"), "ami_id": m.get("ami_id"),
                 "kernel": m.get("kernel"), "partition": m.get("partition") or None,
-                "in_placement_group": meta.get("instances", {}).get(idx, {}).get("in_placement_group")}
+                "in_placement_group": meta.get("instances", {}).get(idx, {}).get("in_placement_group"), "tuning": m.get("tuning")}
         calm = target_values(inst, bursts)
         for t, vals in sorted(target_values(inst).items(), key=lambda kv: target_key(kv[0])):
             q = deciles(vals)
