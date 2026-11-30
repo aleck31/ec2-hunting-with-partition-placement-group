@@ -5,9 +5,18 @@ trap 'echo "HUNT: ERROR line $LINENO: $BASH_COMMAND" >&2' ERR
 
 log() { echo "HUNT: $*"; }
 
+# false when the user brings an AMI: its own tuning stays as it is, on the hunt and on the production host it becomes
+TUNE_HOST=${tune_host}
+
 # SMT should already be off via cpu_options; if the instance came up with it, turn it off before counting cores
 if [ "$(cat /sys/devices/system/cpu/smt/active 2>/dev/null || echo 0)" = 1 ]; then
-  if echo off 2>/dev/null > /sys/devices/system/cpu/smt/control; then log "smt: was on, turned off"; else log "ERROR smt: on and could not be turned off"; fi
+  if [ "$TUNE_HOST" != true ]; then
+    log "smt: on"
+  elif echo off 2>/dev/null > /sys/devices/system/cpu/smt/control; then
+    log "smt: was on, turned off"
+  else
+    log "ERROR smt: on and could not be turned off"
+  fi
 else
   log "smt: off"
 fi
@@ -30,50 +39,48 @@ ISOLATED=2-$((NCPU - 1))
 BIN=/share/bench/sources/cex_latency/target/release/cex_latency
 REBOOT=0
 
-# Turbo and governor are controllable only where the platform exposes them (bare metal)
-if echo 1 2>/dev/null > /sys/devices/system/cpu/intel_pstate/no_turbo; then
-  log "turbo: disabled"
-else
-  log "turbo: not exposed, frequency managed by the platform"
-fi
-if [ -e /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ]; then
-  ok=1
-  for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo performance 2>/dev/null > "$g" || ok=0; done
-  if [ "$ok" -eq 1 ]; then log "governor: performance"; else log "governor: could not set performance"; fi
-else
-  log "governor: cpufreq not exposed, frequency managed by the platform"
-fi
-
-cat > /etc/sysctl.d/90-hunt.conf <<'EOF'
-net.core.busy_poll = 50
-net.core.busy_read = 50
-kernel.numa_balancing = 0
-kernel.timer_migration = 0
-EOF
-sysctl -q -e -p /etc/sysctl.d/90-hunt.conf
-
-# Adaptive RX moderation varies the receive delay per host; turn moderation off (fine at this request rate)
-IFACE=$(ip -o route show default 2>/dev/null | awk '{print $5; exit}') || true
-if [ -n "$IFACE" ] && ethtool -C "$IFACE" adaptive-rx off rx-usecs 0 2>/dev/null; then
-  log "nic: $IFACE interrupt moderation off"
-else
-  log "nic: interrupt moderation unchanged on [$IFACE]"
-fi
-
-if [ "$NCPU" -ge 3 ]; then
-  if echo 3 2>/dev/null > /sys/devices/virtual/workqueue/cpumask; then
-    log "workqueue: unbound work on $HOUSEKEEPING"
+# Runtime tuning for the default AMI
+if [ "$TUNE_HOST" = true ]; then
+  # Turbo and governor are controllable only where the platform exposes them (bare metal)
+  if echo 1 2>/dev/null > /sys/devices/system/cpu/intel_pstate/no_turbo; then
+    log "turbo: disabled"
   else
-    log "workqueue: cpumask unchanged"
+    log "turbo: not exposed, frequency managed by the platform"
+  fi
+  if [ -e /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ]; then
+    ok=1
+    for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo performance 2>/dev/null > "$g" || ok=0; done
+    if [ "$ok" -eq 1 ]; then log "governor: performance"; else log "governor: could not set performance"; fi
+  else
+    log "governor: cpufreq not exposed, frequency managed by the platform"
   fi
 
-  # Keep all device interrupts on the housekeeping cores; irqbalance would spread them back
-  if systemctl is-enabled --quiet irqbalance 2>/dev/null; then systemctl disable --now irqbalance; fi
-  pinned=0
-  for f in /proc/irq/[0-9]*/smp_affinity_list; do
-    if echo "$HOUSEKEEPING" 2>/dev/null > "$f"; then pinned=$((pinned + 1)); fi
-  done
-  log "irq: $pinned IRQs pinned to $HOUSEKEEPING"
+  printf '%s\n' 'net.core.busy_poll = 50' 'net.core.busy_read = 50' 'kernel.numa_balancing = 0' 'kernel.timer_migration = 0' > /etc/sysctl.d/90-hunt.conf
+  sysctl -q -e -p /etc/sysctl.d/90-hunt.conf
+
+  # Adaptive RX moderation varies the receive delay per host; turn moderation off (fine at this request rate)
+  IFACE=$(ip -o route show default 2>/dev/null | awk '{print $5; exit}') || true
+  if [ -n "$IFACE" ] && ethtool -C "$IFACE" adaptive-rx off rx-usecs 0 2>/dev/null; then
+    log "nic: $IFACE interrupt moderation off"
+  else
+    log "nic: interrupt moderation unchanged on [$IFACE]"
+  fi
+
+  if [ "$NCPU" -ge 3 ]; then
+    if echo 3 2>/dev/null > /sys/devices/virtual/workqueue/cpumask; then
+      log "workqueue: unbound work on $HOUSEKEEPING"
+    else
+      log "workqueue: cpumask unchanged"
+    fi
+
+    # Keep all device interrupts on the housekeeping cores; irqbalance would spread them back
+    if systemctl is-enabled --quiet irqbalance 2>/dev/null; then systemctl disable --now irqbalance; fi
+    pinned=0
+    for f in /proc/irq/[0-9]*/smp_affinity_list; do
+      if echo "$HOUSEKEEPING" 2>/dev/null > "$f"; then pinned=$((pinned + 1)); fi
+    done
+    log "irq: $pinned IRQs pinned to $HOUSEKEEPING"
+  fi
 fi
 
 # Toolchain once, rebuild whenever the source in S3 changed (update a running instance by rebooting it)
@@ -99,7 +106,9 @@ fi
 # idle=poll keeps idle cores spinning instead of halting, so waking up for a response is fast.
 CMDLINE="isolcpus=$ISOLATED nohz_full=$ISOLATED rcu_nocbs=$ISOLATED irqaffinity=$HOUSEKEEPING nosmt idle=poll nosoftlockup skew_tick=1 nmi_watchdog=0 audit=0 transparent_hugepage=never clocksource=tsc tsc=reliable"
 MARKER=/var/lib/hunt/cmdline-set
-if [ "$NCPU" -lt 3 ]; then
+if [ "$TUNE_HOST" != true ]; then
+  log "tuning: left to the AMI"
+elif [ "$NCPU" -lt 3 ]; then
   log "cmdline: only $NCPU CPUs, CPU isolation skipped"
 elif grep -qw "isolcpus=$ISOLATED" /proc/cmdline; then
   log "cmdline: active"

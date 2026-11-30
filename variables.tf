@@ -50,7 +50,7 @@ variable "internet_gateway_id" {
 }
 
 variable "ami_id" {
-  description = "AMI to hunt with; set it to your production AMI (x86_64). Null uses the latest AL2023 kernel-6.18 AMI"
+  description = "AMI to hunt with; set it to your production AMI (x86_64), whose own host tuning is then kept. Null uses the latest AL2023 kernel-6.18 AMI, tuned at boot"
   type        = string
   default     = null
 }

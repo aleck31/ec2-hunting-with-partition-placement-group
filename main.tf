@@ -182,6 +182,8 @@ data "cloudinit_config" "cloudinit_client" {
     content_type = "text/x-shellscript-per-boot"
     content = templatefile("${path.module}/scripts/client.sh", {
       s3_bucket = var.s3_bucket
+      # A user's AMI keeps its own tuning; the boot script tunes only the default AMI
+      tune_host = var.ami_id == null
     })
   }
 

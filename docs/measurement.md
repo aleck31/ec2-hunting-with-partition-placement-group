@@ -60,7 +60,7 @@ A partition placement group keeps up to 7 partitions per AZ on separate sets of 
 
 ## Host tuning
 
-`scripts/client.sh` runs at every boot and logs each step as `HUNT: ...` in `/var/log/cloud-init-output.log`:
+`scripts/client.sh` runs at every boot and logs each step as `HUNT: ...` in `/var/log/cloud-init-output.log`. With the default AMI it tunes the host as below; with `ami_id` it only builds the client and logs `tuning: left to the AMI`, keeping the AMI's own tuning on the hunt and on the production host (SMT stays off through `cpu_options`):
 - SMT off (`cpu_options` with the type's core count and one thread per core, plus `nosmt`)
 - cores 2..N-1 isolated (`isolcpus`, `nohz_full`, `rcu_nocbs`), set on first boot with one reboot; the benchmark is pinned to them, on hosts with several NUMA nodes to those on the NIC's node (memory follows, as the default policy allocates locally); interrupts stay on cores 0-1, so on a host whose NIC is not on node 0 they run on another node than the client
 - device interrupts, unbound workqueues and system services on cores 0-1, irqbalance off

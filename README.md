@@ -10,7 +10,7 @@ How it measures, in short ([details](docs/measurement.md)):
 - Ranks by TCP handshake RTT to every endpoint IP (network only, same protocol as real traffic), separately for order entry and market data.
 - All instances sample on one time grid, and each sample is compared with the fleet median at that moment, so load swings on the exchange side cancel out.
 - WebSocket and HTTP round trips confirm the ranking on the production path. Samples go to S3 and are analysed offline.
-- Hosts are tuned for quiet measurement: SMT off, isolated cores, interrupts on housekeeping cores, `idle=poll`, `clocksource=tsc`.
+- With the default AMI, hosts are tuned at boot for quiet measurement: SMT off, isolated cores, interrupts on housekeeping cores, `idle=poll`, `clocksource=tsc`. With your own AMI, its tuning is used as it is.
 
 ## Prerequisites
 
@@ -31,11 +31,11 @@ cp terraform.tfvars.example terraform.tfvars
 |---|---|
 | `aws_vpc_id`, `s3_bucket` | Existing VPC and bucket |
 | `aws_availability_zone_id` | The exchange's AZ **ID** (e.g. `apne1-az4`); AZ names differ between accounts |
-| `instance_type`, `ami_id` | What the winner will run in production. Changing either later stop/starts or relaunches the instance, which loses its host |
+| `instance_type`, `ami_id` | What the winner will run in production. Changing either later stop/starts or relaunches the instance, which loses its host. With `ami_id`, the boot script leaves host tuning to the AMI |
 | `instance_count`, `unplaced_instance_count` | Instances in the partition group (round-robin over 7 partitions, default 7 × `c8i.2xlarge`) and outside it (default 0) |
 | `internet_gateway_id` | The VPC's existing Internet Gateway, if it has one |
 
-See `variables.tf` for the rest. A custom AMI needs cloud-init, python3, AWS CLI v2 and a running SSM Agent, the only way `hunt.py` reaches the instances; if it already sets `isolcpus`, the boot script leaves the kernel command line alone. When baking it with [trading-latency-benchmark](https://github.com/aws-samples/trading-latency-benchmark)'s `tune_os.yaml`, remove the tasks that stop and disable `amazon-ssm-agent`.
+See `variables.tf` for the rest. A custom AMI needs cloud-init, python3, AWS CLI v2 and a running SSM Agent, the only way `hunt.py` reaches the instances. The boot script then only builds the client and leaves the kernel command line, interrupts, NIC and sysctls as the AMI sets them; SMT stays off, set at launch. Untuned hosts give noisier measurements, and history records each host's tuning so only like-tuned hosts are compared. When baking it with [trading-latency-benchmark](https://github.com/aws-samples/trading-latency-benchmark)'s `tune_os.yaml`, remove the tasks that stop and disable `amazon-ssm-agent`.
 
 ### 2. Deploy
 
@@ -44,7 +44,7 @@ sh pack_source.sh                  # package the Rust client, uploaded to S3 by 
 terraform init && terraform apply
 ```
 
-Each instance tunes itself on first boot, reboots once and builds the client, about 2 minutes on `c8i.2xlarge`. It is ready when `grep HUNT: /var/log/cloud-init-output.log` shows `cmdline: active` (or `the AMI sets its own isolcpus`); `hunt.py run` checks this and stops, naming the instances that aren't ready.
+Each instance tunes itself on first boot, reboots once and builds the client, about 2 minutes on `c8i.2xlarge`. It is ready when `grep HUNT: /var/log/cloud-init-output.log` shows `cmdline: active` (with your own AMI, `tuning: left to the AMI`); `hunt.py run` checks this and stops, naming the instances that aren't ready.
 
 ### 3. Measure
 

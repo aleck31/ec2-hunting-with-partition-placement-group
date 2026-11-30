@@ -259,12 +259,12 @@ def target_key(t: str) -> tuple:
     return ipaddress.IPv4Address(ip), int(port or 0)
 
 
-# Ready once the boot script has finished: client built and cores isolated (or isolation left to the AMI or skipped by design)
+# Ready once the boot script has finished: client built and cores isolated, or tuning left to the user's AMI, or too few CPUs to isolate
 READY_CHECK = [
     "s=$(cloud-init status 2>/dev/null | awk '{print $2}')",
     'if [ "$s" != done ]; then echo "boot ${s:-unknown}"',
     f'elif [ ! -x {BIN} ]; then echo "client not built"',
-    "elif ! grep -qE 'HUNT: cmdline: (active|the AMI sets its own isolcpus|only [0-9]+ CPUs)' /var/log/cloud-init-output.log; then echo \"cores not isolated\"",
+    "elif ! grep -qE 'HUNT: (cmdline: (active|the AMI sets its own isolcpus|only [0-9]+ CPUs)|tuning: left to the AMI)' /var/log/cloud-init-output.log; then echo \"cores not isolated\"",
     "else echo ready; fi",
 ]
 
@@ -298,8 +298,8 @@ def cmd_run(a) -> None:
                  f"Internet Gateway (VPC Block Public Access blocks that)")
     pending = not_ready(region, instances)
     if pending:
-        sys.exit(f"Not ready: {', '.join(pending)}. Each instance tunes itself, reboots once and builds the client (about 2 minutes "
-                 f"on c8i.2xlarge); `grep HUNT: /var/log/cloud-init-output.log` on it shows how far it got")
+        sys.exit(f"Not ready: {', '.join(pending)}. Each instance builds the client at boot, after tuning and one reboot with "
+                 f"the default AMI (about 2 minutes on c8i.2xlarge); `grep HUNT: /var/log/cloud-init-output.log` on it shows how far it got")
     cex_args, hosts, resolved, labels, roles, mode = list(a.cex_args), {}, {}, {}, {}, a.mode
     profile = load_profile(a.profile) if a.profile else None
     endpoints = profile["endpoints"] if profile else []

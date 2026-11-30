@@ -46,6 +46,10 @@ run "input_changes_keep_instances" {
     condition     = aws_instance.client_ppg["0"].instance_type == "c8i.2xlarge"
     error_message = "Changing the instance type would stop/start hunted instances"
   }
+  assert {
+    condition     = strcontains(data.cloudinit_config.cloudinit_client.rendered, "TUNE_HOST=false")
+    error_message = "With ami_id the boot script must leave host tuning to the AMI"
+  }
 }
 
 run "partitions_wrap_and_unplaced_follow" {
