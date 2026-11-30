@@ -259,10 +259,47 @@ def target_key(t: str) -> tuple:
     return ipaddress.IPv4Address(ip), int(port or 0)
 
 
+# Ready once the boot script has finished: client built and cores isolated (or isolation left to the AMI or skipped by design)
+READY_CHECK = [
+    "s=$(cloud-init status 2>/dev/null | awk '{print $2}')",
+    'if [ "$s" != done ]; then echo "boot ${s:-unknown}"',
+    f'elif [ ! -x {BIN} ]; then echo "client not built"',
+    "elif ! grep -qE 'HUNT: cmdline: (active|the AMI sets its own isolcpus|only [0-9]+ CPUs)' /var/log/cloud-init-output.log; then echo \"cores not isolated\"",
+    "else echo ready; fi",
+]
+
+
+def not_ready(region: str, instances: dict) -> list:
+    """Instances whose boot script hasn't built the client and isolated the cores yet, each with the reason."""
+    index = {v["id"]: k for k, v in instances.items()}
+    out = []
+    for iid, (status, text) in ssm_run(region, list(index), READY_CHECK, 60).items():
+        reason = text.strip().splitlines()[-1] if text.strip() else f"check {status}"
+        if reason != "ready":
+            out.append((int(index[iid]), f"{index[iid]}:{iid} ({reason})"))
+    return [s for _, s in sorted(out)]
+
+
+def ssm_offline(region: str, instances: dict) -> list:
+    """Instances SSM can't reach now: agent stopped or disabled (e.g. by the AMI), or not registered yet after launch."""
+    info = aws(region, "ssm", "describe-instance-information", "--filters", "Key=InstanceIds,Values=" + ",".join(v["id"] for v in instances.values()))
+    online = {i["InstanceId"] for i in info.get("InstanceInformationList", []) if i.get("PingStatus") == "Online"}
+    return [f"{k}:{v['id']}" for k, v in sorted(instances.items(), key=lambda kv: int(kv[0])) if v["id"] not in online]
+
+
 def cmd_run(a) -> None:
     outs = {k: v["value"] for k, v in json.loads(sh("terraform", f"-chdir={a.tf_dir}", "output", "-json")).items()}
     region, bucket, instances = outs["aws_region"], outs["s3_bucket"], outs["instances"]
     ids = [instances[k]["id"] for k in sorted(instances, key=int)]
+    offline = ssm_offline(region, instances)
+    if offline:
+        sys.exit(f"Not online in SSM: {', '.join(offline)}. hunt.py reaches instances only through SSM: wait for a new instance "
+                 f"to finish booting, or check that its AMI runs amazon-ssm-agent and that it reaches the internet through the "
+                 f"Internet Gateway (VPC Block Public Access blocks that)")
+    pending = not_ready(region, instances)
+    if pending:
+        sys.exit(f"Not ready: {', '.join(pending)}. Each instance tunes itself, reboots once and builds the client (about 2 minutes "
+                 f"on c8i.2xlarge); `grep HUNT: /var/log/cloud-init-output.log` on it shows how far it got")
     cex_args, hosts, resolved, labels, roles, mode = list(a.cex_args), {}, {}, {}, {}, a.mode
     profile = load_profile(a.profile) if a.profile else None
     endpoints = profile["endpoints"] if profile else []

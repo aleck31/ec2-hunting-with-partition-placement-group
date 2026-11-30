@@ -16,6 +16,7 @@ How it measures, in short ([details](docs/measurement.md)):
 
 - Terraform >= 1.7, AWS CLI v2 with credentials for the account, Python 3.11+
 - An existing VPC and S3 bucket in the region, and a vCPU quota well above the fleet size
+- Instances reach the exchange directly through the Internet Gateway with their public IPs (a NAT gateway would add its own hop to every measurement). If VPC Block Public Access is on in the region, the hunting VPC needs an exclusion: `allow-bidirectional` in ingress-only mode, `allow-egress` in bidirectional mode
 - x86_64 instance types; the boot-time tuning targets Amazon Linux 2023
 
 ## Usage
@@ -34,7 +35,7 @@ cp terraform.tfvars.example terraform.tfvars
 | `instance_count`, `unplaced_instance_count` | Instances in the partition group (round-robin over 7 partitions, default 7 × `c8i.2xlarge`) and outside it (default 0) |
 | `internet_gateway_id` | The VPC's existing Internet Gateway, if it has one |
 
-See `variables.tf` for the rest. A custom AMI needs cloud-init, AWS CLI v2 and SSM Agent; if it already sets `isolcpus`, the boot script leaves the kernel command line alone.
+See `variables.tf` for the rest. A custom AMI needs cloud-init, python3, AWS CLI v2 and a running SSM Agent, the only way `hunt.py` reaches the instances; if it already sets `isolcpus`, the boot script leaves the kernel command line alone. When baking it with [trading-latency-benchmark](https://github.com/aws-samples/trading-latency-benchmark)'s `tune_os.yaml`, remove the tasks that stop and disable `amazon-ssm-agent`.
 
 ### 2. Deploy
 
@@ -43,7 +44,7 @@ sh pack_source.sh                  # package the Rust client, uploaded to S3 by 
 terraform init && terraform apply
 ```
 
-Each instance tunes itself on first boot, reboots once and builds the client, about 2 minutes on `c8i.2xlarge`. It is ready when `grep HUNT: /var/log/cloud-init-output.log` shows `cmdline: active` (or `the AMI sets its own isolcpus`).
+Each instance tunes itself on first boot, reboots once and builds the client, about 2 minutes on `c8i.2xlarge`. It is ready when `grep HUNT: /var/log/cloud-init-output.log` shows `cmdline: active` (or `the AMI sets its own isolcpus`); `hunt.py run` checks this and stops, naming the instances that aren't ready.
 
 ### 3. Measure
 
